@@ -1011,10 +1011,11 @@ def setup_logging(log_dir: Path, verbose: bool = False) -> logging.Logger:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
-        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
 
     parser = argparse.ArgumentParser(description="本地考勤打卡提醒（飞书）")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
@@ -1023,9 +1024,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--verbose", action="store_true", help="输出调试日志")
     args = parser.parse_args(argv)
 
-    config_path = Path(args.config).resolve()
-    cfg = load_config(config_path)
     logger = setup_logging(BASE_DIR / "logs", verbose=args.verbose)
+    config_path = Path(args.config).resolve()
+    try:
+        cfg = load_config(config_path)
+    except SystemExit as exc:
+        logger.error("配置校验失败：%s（配置文件：%s）", exc, config_path)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        logger.error("读取配置失败：%s（配置文件：%s）", exc, config_path)
+        return 2
     state_name = "state.dryrun.json" if args.dry_run else "state.json"
     state_path = BASE_DIR / state_name
     if not acquire_service_instance_lock(state_path):

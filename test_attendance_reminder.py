@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+import attendance_reminder as reminder_mod
 from attendance_reminder import (
     FeishuClient,
     ReminderEngine,
@@ -33,7 +34,7 @@ DAY_END = 1798732800  # 2027-01-01 00:00:00 +08
 
 CFG = {
     "employee_type": "employee_id",
-    "employee_id": "e593ebee",
+    "employee_id": "user_test_employee",
     "receive_open_id": "ou_test",
     "timezone": "Asia/Shanghai",
     "lead_seconds": 60,
@@ -657,6 +658,32 @@ class TestReminderBehaviour(EngineTestCase):
         self.assertEqual(next_slot(T_IN1, 300, T_IN1 + 60), T_IN1 + 300)
         self.assertEqual(next_slot(T_IN1, 300, T_IN1 + 300), T_IN1 + 600)
         self.assertEqual(next_slot(T_IN1, 300, T_IN1 + 301), T_IN1 + 600)
+
+
+class ReminderMainConfigErrorTests(unittest.TestCase):
+    def test_missing_employee_id_is_logged_and_returns_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            cfg = dict(CFG)
+            cfg["employee_id"] = ""
+            config_path = tmpdir / "config.json"
+            config_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+            logger = logging.getLogger("reminder")
+            old_handlers = list(logger.handlers)
+            try:
+                with mock.patch.object(reminder_mod, "BASE_DIR", tmpdir):
+                    code = reminder_mod.main(
+                        ["--config", str(config_path), "--once", "--dry-run"]
+                    )
+                self.assertEqual(code, 2)
+                log_path = tmpdir / "logs" / "attendance_reminder.log"
+                log_text = log_path.read_text(encoding="utf-8")
+                self.assertIn("缺少 employee_id", log_text)
+            finally:
+                for handler in list(logger.handlers):
+                    if handler not in old_handlers:
+                        logger.removeHandler(handler)
+                        handler.close()
 
 
 if __name__ == "__main__":

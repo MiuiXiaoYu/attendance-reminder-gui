@@ -393,6 +393,11 @@ class AttendanceReminderApp:
         self.search_results: list[dict] = []
         self.search_default_app = ""
         self._updating_recipient = False
+        self._fetching_employee_id = False
+        self._service_state_restore_pending = bool(
+            self.cfg.get("remember_service_state", True)
+            and self.cfg.get("service_last_running", False)
+        )
 
         self._setup_style()
         self._build_header()
@@ -404,6 +409,15 @@ class AttendanceReminderApp:
         self._refresh_date_widgets()
         self.refresh_ui()
         self.root.after(80, self._drain_ui_queue)
+        self._maybe_auto_fetch_employee_id()
+        if self._service_state_restore_pending:
+            self.root.after(1200, self._restore_service_state_if_needed)
+
+    def _maybe_auto_fetch_employee_id(self) -> None:
+        """首次运行时配置模板没有 employee_id，后台尝试用当前 lark-cli 登录用户自动补全。"""
+        if self.employee_id_var.get().strip():
+            return
+        self.root.after(800, lambda: self._on_fetch_employee_id(quiet=True))
 
     # ------------------------------------------------------------------ #
     # 配置读取与基础
@@ -415,7 +429,7 @@ class AttendanceReminderApp:
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("配置读取失败", f"无法读取 {self.cfg_path}:\n{exc}")
             data = {}
-        data.setdefault("employee_id", "e593ebee")
+        data.setdefault("employee_id", "")
         data.setdefault("receive_open_id", "")
         data.setdefault("receive_name", "")
         data.setdefault("send_profile", "")
@@ -425,6 +439,8 @@ class AttendanceReminderApp:
         data.setdefault("reminder_dates", [])
         data.setdefault("excluded_dates", [])
         data.setdefault("reminder_weekdays", [])
+        data.setdefault("remember_service_state", True)
+        data.setdefault("service_last_running", False)
         return data
 
     @staticmethod
@@ -803,22 +819,46 @@ class AttendanceReminderApp:
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(1, weight=1)
 
-        app_frame = ttk.LabelFrame(tab, text="发送应用（飞书开放平台应用 App ID / App Secret）", padding=14)
+        app_frame = ttk.LabelFrame(
+            tab, text="考勤用户与发送应用（employee_id / App ID / App Secret）", padding=14
+        )
         app_frame.grid(row=0, column=0, sticky="ew")
         app_frame.columnconfigure(1, weight=1)
-        ttk.Label(app_frame, text="App ID：").grid(row=0, column=0, sticky="w")
+
+        ttk.Label(app_frame, text="考勤用户 ID（employee_id）：").grid(row=0, column=0, sticky="w")
+        self.employee_id_var = tk.StringVar(value=str(self.cfg.get("employee_id") or ""))
+        self.employee_id_entry = ttk.Entry(
+            app_frame, textvariable=self.employee_id_var, width=64
+        )
+        self.employee_id_entry.grid(row=0, column=1, sticky="ew", padx=(4, 10))
+        self.employee_id_btn = self._button(
+            app_frame, "填入当前登录用户", self._on_fetch_employee_id, primary=False, padx=12, pady=3
+        )
+        self.employee_id_btn.grid(row=0, column=2)
+        if self.employee_id_var.get().strip():
+            initial_employee_status = "已填入考勤用户 ID；更换登录用户后可点击右侧按钮重新获取"
+        else:
+            initial_employee_status = (
+                "尚未填写：启动后会自动尝试获取当前 lark-cli 登录用户，也可点击右侧按钮获取"
+            )
+        self.employee_status_var = tk.StringVar(value=initial_employee_status)
+        ttk.Label(
+            app_frame, textvariable=self.employee_status_var, foreground=TEXT_MUTED
+        ).grid(row=1, column=1, columnspan=2, sticky="w", padx=(4, 0), pady=(4, 0))
+
+        ttk.Label(app_frame, text="App ID：").grid(row=2, column=0, sticky="w", pady=(10, 0))
         self.app_id_var = tk.StringVar(value=str(self.cfg.get("send_app_id") or ""))
         self.app_id_entry = ttk.Entry(app_frame, textvariable=self.app_id_var, width=64)
         self.app_id_entry.grid(
-            row=0, column=1, sticky="ew", padx=(4, 10)
+            row=2, column=1, sticky="ew", padx=(4, 10), pady=(10, 0)
         )
 
-        ttk.Label(app_frame, text="App Secret：").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(app_frame, text="App Secret：").grid(row=3, column=0, sticky="w", pady=(10, 0))
         self.app_secret_var = tk.StringVar(value=str(self.cfg.get("send_app_secret") or ""))
         self.app_secret_entry = ttk.Entry(
             app_frame, textvariable=self.app_secret_var, width=64, show="•"
         )
-        self.app_secret_entry.grid(row=1, column=1, sticky="ew", padx=(4, 10), pady=(10, 0))
+        self.app_secret_entry.grid(row=3, column=1, sticky="ew", padx=(4, 10), pady=(10, 0))
         for sequence in (
             "<<Copy>>", "<Control-c>", "<Control-C>", "<Control-x>", "<Control-X>",
             "<<Cut>>", "<Control-Insert>", "<Shift-Delete>", "<Button-3>",
@@ -831,7 +871,7 @@ class AttendanceReminderApp:
                 "两项都留空则兼容使用本机 lark-cli 当前默认 profile。考勤打卡查询始终使用 lark-cli 登录用户身份，不受影响。"
             ),
             foreground=TEXT_MUTED, justify="left", wraplength=900,
-        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
 
         recipient_frame = ttk.LabelFrame(tab, text="提醒人", padding=14)
         recipient_frame.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
@@ -874,7 +914,7 @@ class AttendanceReminderApp:
             side="left"
         )
         self.search_listbox = tk.Listbox(
-            recipient_frame, height=3, exportselection=False, activestyle="none",
+            recipient_frame, height=2, exportselection=False, activestyle="none",
             relief="flat", highlightbackground=CARD_BORDER, highlightthickness=1,
             font=("Microsoft YaHei UI", 9),
         )
@@ -908,7 +948,12 @@ class AttendanceReminderApp:
             row=7, column=0, columnspan=3, sticky="w", pady=(10, 0)
         )
 
-        for entry in (self.app_id_entry, self.app_secret_entry, self.recipient_entry):
+        for entry in (
+            self.employee_id_entry,
+            self.app_id_entry,
+            self.app_secret_entry,
+            self.recipient_entry,
+        ):
             entry.bind("<FocusOut>", lambda _event: self._persist_app_settings(restart=True))
             entry.bind("<Return>", lambda _event: self._persist_app_settings(restart=True))
         self.recipient_openid_var.trace_add("write", self._on_recipient_openid_changed)
@@ -1281,6 +1326,7 @@ class AttendanceReminderApp:
         try:
             self.service.stop()
             self.service.start()
+            self._persist_service_state(True)
             self.root.after(1200, self._check_service_started)
             self.dates_save_var.set("✓ 日期/星期设置已自动保存，提醒服务已重启")
             self.app_save_var.set("✓ 应用与提醒人信息已自动保存，提醒服务已重启")
@@ -1301,20 +1347,28 @@ class AttendanceReminderApp:
             self.recipient_name_var.set("")
 
     def _persist_app_settings(self, restart: bool = False) -> bool:
-        """把 App ID/App Secret、提醒人 open_id 和姓名自动写入 config.json。"""
+        """把 App ID/App Secret、提醒人 open_id/姓名、考勤用户 employee_id 自动写入 config.json。"""
         if self._closing:
             return False
         new_cfg = dict(self.cfg)
         app_id, app_secret = self._app_credentials_from_form()
+        employee_id = self.employee_id_var.get().strip()
         openid = self.recipient_openid_var.get().strip()
         name = self.recipient_name_var.get().strip()
         new_cfg["send_app_id"] = app_id
         new_cfg["send_app_secret"] = app_secret
+        new_cfg["employee_id"] = employee_id
         new_cfg["receive_open_id"] = openid
         new_cfg["receive_name"] = name
         changed = any(
             new_cfg.get(key) != self.cfg.get(key)
-            for key in ("send_app_id", "send_app_secret", "receive_open_id", "receive_name")
+            for key in (
+                "send_app_id",
+                "send_app_secret",
+                "employee_id",
+                "receive_open_id",
+                "receive_name",
+            )
         )
         try:
             self._write_config(new_cfg)
@@ -1326,13 +1380,90 @@ class AttendanceReminderApp:
         self._update_summary()
         self.app_save_var.set("✓ 应用与提醒人信息已自动保存")
         valid = (
-            bool(openid)
+            bool(employee_id)
+            and bool(openid)
             and openid.startswith("ou_")
             and bool(app_id) == bool(app_secret)
         )
         if restart and changed and valid and self.service.is_running():
             self._schedule_auto_service_restart()
         return True
+
+    def _on_fetch_employee_id(self, quiet: bool = False) -> None:
+        """用 lark-cli 当前登录用户获取本人的 user_id 作为 employee_id，并填入/保存。"""
+        if self._closing:
+            return
+        if getattr(self, "_fetching_employee_id", False):
+            return
+        self._fetching_employee_id = True
+        self.employee_status_var.set("正在通过 lark-cli 获取当前登录用户的 employee_id…")
+        try:
+            self.employee_id_btn.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+        cfg_snapshot = dict(self.cfg)
+        app_id, app_secret = self._app_credentials_from_form()
+        cfg_snapshot["send_app_id"] = app_id
+        cfg_snapshot["send_app_secret"] = app_secret
+
+        def work():
+            payload = run_cli_json(
+                cfg_snapshot,
+                ["contact", "+get-user", "--as", "user"],
+                timeout=45,
+            )
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, dict):
+                data = payload if isinstance(payload, dict) else {}
+            user = data.get("user") if isinstance(data.get("user"), dict) else data
+            user_id = ""
+            if isinstance(user, dict):
+                for key in ("user_id", "employee_id"):
+                    value = user.get(key)
+                    if value:
+                        user_id = str(value).strip()
+                        break
+            if not user_id:
+                raise CliError("lark-cli 未返回当前登录用户的 user_id")
+            return user_id
+
+        def on_ok(user_id: str) -> None:
+            self._fetching_employee_id = False
+            try:
+                self.employee_id_btn.configure(state="normal")
+            except Exception:  # noqa: BLE001
+                pass
+            self.employee_id_var.set(user_id)
+            saved = self._persist_app_settings(restart=not quiet)
+            if saved:
+                self.employee_status_var.set("✓ 已填入并保存当前登录用户的 employee_id")
+            else:
+                self.employee_status_var.set("已填入 employee_id，但自动保存失败，请点击“保存设置”")
+            if not quiet:
+                messagebox.showinfo(
+                    "获取成功", f"已填入当前登录用户的 employee_id：\n{user_id}"
+                )
+
+        def on_error(message: str) -> None:
+            self._fetching_employee_id = False
+            try:
+                self.employee_id_btn.configure(state="normal")
+            except Exception:  # noqa: BLE001
+                pass
+            if self.employee_id_var.get().strip():
+                self.employee_status_var.set(f"获取失败（仍使用已填写的 ID）：{message}")
+            else:
+                self.employee_status_var.set(f"获取失败：{message}")
+            if not quiet:
+                messagebox.showwarning(
+                    "获取 employee_id 失败",
+                    "无法获取当前登录用户的 employee_id。\n\n"
+                    f"{message}\n\n"
+                    "请确认本机已安装并登录 lark-cli（lark-cli auth login），"
+                    "或在飞书管理后台查看你的 user_id 后手动填写。",
+                )
+
+        self._run_async(work, on_ok, on_error)
 
     def _on_search_recipient(self) -> None:
         """输入姓名 -> 用 lark-cli 登录用户搜索 -> 按当前发送 App 转换为 open_id。"""
@@ -1676,6 +1807,13 @@ class AttendanceReminderApp:
         cfg["send_app_id"] = app_id
         cfg["send_app_secret"] = app_secret
 
+        employee_id = self.employee_id_var.get().strip()
+        if not employee_id:
+            raise ValueError(
+                "考勤用户 ID（employee_id）不能为空，可点击“填入当前登录用户”自动获取"
+            )
+        cfg["employee_id"] = employee_id
+
         openid = self.recipient_openid_var.get().strip()
         if not openid:
             raise ValueError("提醒人 open_id 不能为空")
@@ -1712,6 +1850,7 @@ class AttendanceReminderApp:
         if was_running and restart:
             self.service.stop()
             self.service.start()
+            self._persist_service_state(True)
             self.root.after(1200, self._check_service_started)
             restart_text = "提醒服务已按新设置重启。"
         elif was_running:
@@ -1729,6 +1868,39 @@ class AttendanceReminderApp:
     # ------------------------------------------------------------------ #
     # 服务启停
     # ------------------------------------------------------------------ #
+    def _persist_service_state(self, running: bool) -> None:
+        """把提醒服务最近一次开关状态写入 config.json，供下次启动自动恢复。"""
+        value = bool(running)
+        new_cfg = dict(self.cfg)
+        if bool(new_cfg.get("service_last_running", False)) == value:
+            return
+        new_cfg["service_last_running"] = value
+        try:
+            self._write_config(new_cfg)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.bottom_status_var.set(f"提醒状态保存失败：{exc}")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self.cfg = new_cfg
+
+    def _restore_service_state_if_needed(self) -> None:
+        """启动时恢复上次退出前记录的提醒开关状态（只会在当前停止时自动启动）。"""
+        if self._closing or not self._service_state_restore_pending:
+            return
+        if self.service.is_running():
+            self._service_state_restore_pending = False
+            return
+        if getattr(self, "_fetching_employee_id", False):
+            self.root.after(400, self._restore_service_state_if_needed)
+            return
+        if not self.employee_id_var.get().strip():
+            self._service_state_restore_pending = False
+            return
+        self._service_state_restore_pending = False
+        self._handle_start()
+
     def _handle_start(self) -> None:
         if self.service.is_running():
             return
@@ -1739,6 +1911,7 @@ class AttendanceReminderApp:
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("启动失败", f"无法启动提醒服务：\n{exc}")
             return
+        self._persist_service_state(True)
         self.root.after(1200, self._check_service_started)
         self.refresh_ui()
 
@@ -1746,22 +1919,40 @@ class AttendanceReminderApp:
         self._cancel_auto_restart()
         if self.service.is_running():
             self.service.stop()
+        self._persist_service_state(self.service.is_running())
         self.refresh_ui()
 
     def _check_service_started(self) -> None:
         if self.service.is_running():
             return
         tail = ""
-        try:
-            lines = CONSOLE_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-            tail = "\n".join(lines[-12:])
-        except Exception:  # noqa: BLE001
-            pass
+        candidates: list[tuple[float, int, str]] = []
+        for priority, path in enumerate((CONSOLE_FILE, LOG_FILE)):
+            try:
+                text = self._read_log_text(path)
+            except Exception:  # noqa: BLE001
+                continue
+            lines = [line for line in text.splitlines() if line.strip()]
+            if lines:
+                candidates.append((path.stat().st_mtime, -priority, "\n".join(lines[-12:])))
+        if candidates:
+            tail = max(candidates, key=lambda item: (item[0], item[1]))[2]
         messagebox.showerror(
             "提醒服务启动失败",
             "提醒服务进程已退出，可能是配置或登录态问题。\n\n" + (tail or "请查看 logs 目录日志。"),
         )
         self.refresh_ui()
+
+    @staticmethod
+    def _read_log_text(path: Path) -> str:
+        """读取服务日志，兼容 UTF-8 与个别旧版本写出的 GBK 文本。"""
+        data = path.read_bytes()
+        for encoding in ("utf-8-sig", "gbk"):
+            try:
+                return data.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        return data.decode("utf-8", errors="replace")
 
     def _toggle_service(self) -> None:
         if self.service.is_running():
@@ -1880,6 +2071,8 @@ class AttendanceReminderApp:
         if self._closing:
             return
         self._persist_app_settings(restart=False)
+        # 先记录关闭前的开关状态，再停止子进程，下次启动时据此自动恢复。
+        self._persist_service_state(self.service.is_running())
         self._closing = True
         self._cancel_auto_restart()
         try:
@@ -1975,6 +2168,7 @@ class AttendanceReminderApp:
             return {}
 
     def _gui_day_allowed(self, day: int) -> bool:
+        """与提醒引擎 _day_allowed 保持一致：不提醒日期优先，指定日期与星期取并集。"""
         try:
             d = day_int_to_date(day)
         except Exception:  # noqa: BLE001
@@ -1984,8 +2178,8 @@ class AttendanceReminderApp:
         if day_str in excluded:
             return False
         dates = {str(x).strip() for x in (self.cfg.get("reminder_dates") or [])}
-        if dates and day_str not in dates:
-            return False
+        if day_str in dates:
+            return True
         weekdays = set()
         for x in self.cfg.get("reminder_weekdays") or []:
             try:
@@ -1994,7 +2188,9 @@ class AttendanceReminderApp:
                 continue
             if 1 <= v <= 7:
                 weekdays.add(v)
-        if weekdays and d.isoweekday() not in weekdays:
+        if weekdays:
+            return d.isoweekday() in weekdays
+        if dates:
             return False
         return True
 

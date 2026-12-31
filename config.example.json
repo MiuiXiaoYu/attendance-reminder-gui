@@ -12,6 +12,8 @@
   "reminder_dates": [],
   "excluded_dates": [],
   "reminder_weekdays": [],
+  "remember_service_state": true,
+  "service_last_running": false,
   "lead_seconds": 60,
   "overdue_seconds": 60,
   "repeat_every_minutes": 5,

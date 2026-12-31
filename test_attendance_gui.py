@@ -11,10 +11,18 @@ import threading
 import tkinter as tk
 import unittest
 import uuid
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 import attendance_gui as gui
+
+
+def _run_async_inline(work, on_success, on_error):
+    try:
+        on_success(work())
+    except Exception as exc:  # noqa: BLE001
+        on_error(str(exc))
 
 
 class GuiConfigTests(unittest.TestCase):
@@ -25,12 +33,12 @@ class GuiConfigTests(unittest.TestCase):
         if not cfg_source.exists():
             cfg_source = gui.BASE_DIR / "config.example.json"
         cfg = json.loads(cfg_source.read_text(encoding="utf-8"))
-        cfg["employee_id"] = "e593ebee"
+        cfg["employee_id"] = "user_test_employee"
         cfg["send_profile"] = ""
         cfg["send_app_id"] = ""
         cfg["send_app_secret"] = ""
         cfg["attendance_profile"] = ""
-        cfg["receive_open_id"] = "ou_c013cd10c4e3d7265d55e444cc93c59f"
+        cfg["receive_open_id"] = "ou_test_recipient"
         cfg["receive_name"] = ""
         cfg["reminder_dates"] = []
         cfg["excluded_dates"] = []
@@ -87,7 +95,7 @@ class GuiConfigTests(unittest.TestCase):
         self.assertEqual(cfg["send_app_id"], "")
         self.assertEqual(cfg["send_app_secret"], "")
         self.assertEqual(cfg["receive_name"], "")
-        self.assertEqual(cfg["receive_open_id"], "ou_c013cd10c4e3d7265d55e444cc93c59f")
+        self.assertEqual(cfg["receive_open_id"], "ou_test_recipient")
         self.assertTrue(cfg["stop_last_event_at_day_end"])
         self.assertTrue(self.app._save_settings(show_message=False, restart=False))
         saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
@@ -147,16 +155,46 @@ class GuiConfigTests(unittest.TestCase):
         ):
             self.assertEqual(saved[key], cfg[key], key)
         # 其他配置项保留
-        self.assertEqual(saved["employee_id"], "e593ebee")
+        self.assertEqual(saved["employee_id"], "user_test_employee")
         self.assertEqual(saved["timezone"], "Asia/Shanghai")
 
-    def test_day_allowed_intersection_in_gui(self):
+    def test_day_allowed_union_in_gui(self):
         self.app._set_date_state("2027-01-01", "on")  # 周五
         self.app.weekday_vars[1].set(True)
         self.app.weekday_vars[5].set(True)
         self.assertTrue(self.app._save_settings(show_message=False, restart=False))
         self.assertTrue(self.app._gui_day_allowed(20270101))   # 指定日期 + 周五
-        self.assertFalse(self.app._gui_day_allowed(20270102))  # 未指定日期
+        self.assertTrue(self.app._gui_day_allowed(20270104))   # 周一（未指定日期）
+        self.assertTrue(self.app._gui_day_allowed(20270108))   # 周五（未指定日期）
+        self.assertFalse(self.app._gui_day_allowed(20270102))  # 周六
+
+    def test_next_reminder_uses_union_of_dates_and_weekdays(self):
+        # 指定日期 2027-01-01（周五）且勾选周一；2027-01-04 是周一但不在指定日期中。
+        self.app._set_date_state("2027-01-01", "on")
+        self.app.weekday_vars[1].set(True)
+        self.assertTrue(self.app._save_settings(show_message=False, restart=False))
+        now = datetime(2027, 1, 4, 10, 0, tzinfo=self.app.tz).timestamp()
+        event_time = int(now) + 600  # 10:10 下班/上班事件均在次日窗口内
+        state = {
+            "events": {
+                f"20270104-{event_time}-out": {
+                    "day": 20270104,
+                    "time": event_time,
+                    "kind": "out",
+                    "phase": "pending",
+                    "green_count": 0,
+                    "red_count": 0,
+                    "next_followup_at": 0,
+                }
+            }
+        }
+        gui.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        self.app._refresh_schedule_table(now, True)
+        text = self.app.next_label.cget("text")
+        self.assertIn("10:09:00", text)
+        self.assertIn("下班打卡", text)
+        self.assertNotIn("—", text)
+        self.assertEqual(len(self.app.tree.get_children()), 1)
 
     def test_date_off_state_saved_and_blocks_reminder(self):
         self.app._set_date_state("2027-01-01", "on")  # 开启（淡绿）
@@ -456,6 +494,153 @@ class GuiConfigTests(unittest.TestCase):
             self.assertEqual(app2.app_secret_var.get(), "auto-secret")
             self.assertEqual(app2.recipient_openid_var.get(), "ou_auto_user_2")
             self.assertEqual(app2.recipient_name_var.get(), "")
+        finally:
+            root2.destroy()
+
+    def test_employee_id_field_collect_and_autosave(self):
+        entry = self.app.employee_id_entry
+        self.assertTrue(entry.bind("<FocusOut>"))
+        self.assertTrue(entry.bind("<Return>"))
+        self.app.employee_id_var.set("user_abc123")
+        cfg = self.app._collect_config()
+        self.assertEqual(cfg["employee_id"], "user_abc123")
+        self.assertTrue(self.app._persist_app_settings(restart=False))
+        saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["employee_id"], "user_abc123")
+        self.assertIn("已自动保存", self.app.app_save_var.get())
+
+    def test_empty_employee_id_blocks_save_and_service_start(self):
+        self.app.employee_id_var.set("")
+        with self.assertRaises(ValueError) as ctx:
+            self.app._collect_config()
+        self.assertIn("填入当前登录用户", str(ctx.exception))
+        with mock.patch.object(gui.messagebox, "showerror") as err:
+            self.assertFalse(self.app._save_settings(show_message=False, restart=False))
+            self.assertTrue(err.called)
+            with mock.patch.object(self.app.service, "start") as start:
+                self.app._handle_start()
+            start.assert_not_called()
+
+    def test_fetch_employee_id_fills_and_saves(self):
+        payload = {"ok": True, "data": {"user": {"user_id": "user_fetched"}}}
+        with mock.patch.object(gui, "run_cli_json", return_value=payload) as cli, \
+                mock.patch.object(self.app, "_run_async", side_effect=_run_async_inline):
+            self.app._on_fetch_employee_id(quiet=True)
+        self.assertFalse(self.app._fetching_employee_id)
+        self.assertEqual(self.app.employee_id_var.get(), "user_fetched")
+        saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["employee_id"], "user_fetched")
+        self.assertIn("已填入并保存", self.app.employee_status_var.get())
+        cli.assert_called_once()
+        args, kwargs = cli.call_args
+        self.assertEqual(args[1], ["contact", "+get-user", "--as", "user"])
+        self.assertEqual(kwargs.get("timeout"), 45)
+
+    def test_fetch_employee_id_manual_failure_warns(self):
+        self.app.employee_id_var.set("")
+        with mock.patch.object(gui, "run_cli_json", side_effect=gui.CliError("未登录")), \
+                mock.patch.object(gui.messagebox, "showwarning") as warn, \
+                mock.patch.object(self.app, "_run_async", side_effect=_run_async_inline):
+            self.app._on_fetch_employee_id(quiet=False)
+        self.assertFalse(self.app._fetching_employee_id)
+        self.assertTrue(warn.called)
+        self.assertIn("未登录", self.app.employee_status_var.get())
+        self.assertEqual(self.app.employee_id_var.get(), "")
+
+    def test_empty_employee_id_schedules_auto_fetch(self):
+        self.app.employee_id_var.set("")
+        with mock.patch.object(self.root, "after") as after, \
+                mock.patch.object(self.app, "_on_fetch_employee_id") as fetch:
+            self.app._maybe_auto_fetch_employee_id()
+            after.assert_called_once()
+            delay, callback = after.call_args.args
+            self.assertEqual(delay, 800)
+            callback()
+            fetch.assert_called_once_with(quiet=True)
+
+    def test_service_start_failure_message_decodes_gbk_console(self):
+        console = self.tmpdir / "console.log"
+        console.write_bytes("config.json 缺少 employee_id\n".encode("gbk"))
+        with mock.patch.object(self.app.service, "is_running", return_value=False), \
+                mock.patch.object(gui.messagebox, "showerror") as err:
+            self.app._check_service_started()
+        self.assertTrue(err.called)
+        self.assertIn("缺少 employee_id", err.call_args[0][1])
+
+    def test_service_toggle_persists_last_running_state(self):
+        running = {"value": False}
+        with mock.patch.object(
+            self.app.service, "is_running", side_effect=lambda: running["value"]
+        ), mock.patch.object(
+            self.app.service, "start", side_effect=lambda: running.__setitem__("value", True)
+        ), mock.patch.object(
+            self.app.service, "stop", side_effect=lambda: running.__setitem__("value", False)
+        ):
+            self.app._handle_start()
+            self.assertTrue(running["value"])
+            saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["service_last_running"])
+
+            self.app._handle_stop()
+            self.assertFalse(running["value"])
+            saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(saved["service_last_running"])
+
+    def test_quit_records_running_state_before_stopping(self):
+        with mock.patch.object(self.app.service, "is_running", return_value=True), \
+                mock.patch.object(self.app.service, "stop") as stop, \
+                mock.patch.object(self.app, "_persist_app_settings"), \
+                mock.patch.object(self.root, "destroy"):
+            self.app.quit_app()
+        saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertTrue(saved["service_last_running"])
+        stop.assert_called_once()
+
+    def test_restart_restores_running_state(self):
+        self.app._persist_service_state(True)
+        self.root.destroy()
+        root2 = tk.Tk()
+        root2.withdraw()
+        try:
+            with mock.patch.object(gui.AttendanceReminderApp, "_handle_start") as start:
+                app2 = gui.AttendanceReminderApp(root2)
+                root2.update_idletasks()
+                self.assertTrue(app2._service_state_restore_pending)
+                app2._restore_service_state_if_needed()
+                start.assert_called_once_with()
+        finally:
+            root2.destroy()
+
+    def test_restart_keeps_stopped_when_last_state_off(self):
+        self.app._persist_service_state(False)
+        self.root.destroy()
+        root2 = tk.Tk()
+        root2.withdraw()
+        try:
+            with mock.patch.object(gui.AttendanceReminderApp, "_handle_start") as start:
+                app2 = gui.AttendanceReminderApp(root2)
+                root2.update_idletasks()
+                self.assertFalse(app2._service_state_restore_pending)
+                app2._restore_service_state_if_needed()
+                start.assert_not_called()
+        finally:
+            root2.destroy()
+
+    def test_restore_can_be_disabled_in_config(self):
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg["remember_service_state"] = False
+        cfg["service_last_running"] = True
+        self.cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        self.root.destroy()
+        root2 = tk.Tk()
+        root2.withdraw()
+        try:
+            with mock.patch.object(gui.AttendanceReminderApp, "_handle_start") as start:
+                app2 = gui.AttendanceReminderApp(root2)
+                root2.update_idletasks()
+                self.assertFalse(app2._service_state_restore_pending)
+                app2._restore_service_state_if_needed()
+                start.assert_not_called()
         finally:
             root2.destroy()
 
