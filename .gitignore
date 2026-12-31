@@ -1,0 +1,46 @@
+# ===== 本地敏感配置（包含 App Secret、提醒人 open_id 等）=====
+config.json
+*.local.json
+.env
+.env.*
+secrets.*
+
+# ===== 运行状态与日志 =====
+logs/
+*.log
+state.json
+state.json.tmp
+state.dryrun.json
+state.dryrun.json.tmp
+
+# ===== Python 缓存 =====
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+
+# ===== PyInstaller 构建产物 =====
+build/
+dist/
+*.spec
+release/
+*.exe
+*.zip
+
+# ===== 编辑器 / 系统文件 =====
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+desktop.ini
+.DS_Store

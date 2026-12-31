@@ -1,0 +1,3 @@
+# GUI 依赖（tkinter 为 Python 标准库；本机 bundled Python 已预装）
+pystray>=0.19.5
+Pillow>=10.0
